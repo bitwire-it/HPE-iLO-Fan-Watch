@@ -1,81 +1,60 @@
-# **HPE iLO Fan-Watch Installer**
+# HPE iLO Fan-Watch Installer
 
-An interactive installer and systemd-based thermal watchdog for **HPE ProLiant Gen10/Gen11 servers**. It uses HPE's **official Python Redfish tooling** (`python-ilorest-library` — the same engine behind the `ilorest` RESTful Interface Tool) to optimize fan speeds and reduce unnecessary noise while maintaining safe thermal operating limits.
+Interactive installer and systemd thermal watchdog for **HPE ProLiant Gen10/Gen11 servers**. Uses HPE's official `python-ilorest-library` (Redfish) to reduce fan noise via `Oem.Hpe.FanPercentAdjust` while keeping thermals safe.
 
-This tool is designed for deployments where the host OS lacks a compatible HPE AMS/AMSD package path, but iLO Redfish access is available and the platform supports the `Oem.Hpe.FanPercentAdjust` property on the thermal endpoint. It uses **only supported Redfish APIs** — no firmware modifications, no unsupported binary patching, no fan hacks.
+No firmware hacks. No binary patching. Supported Redfish APIs only.
 
-## **Overview**
+## How It Works
 
-The installer configures a local service that monitors the iLO thermal endpoint, evaluates designated hardware sensors, and dynamically updates the `FanPercentAdjust` value based on real-time temperature data.
+The service polls `https://<ILO_HOST>/redfish/v1/Chassis/1/Thermal/` and updates `FanPercentAdjust` based on monitored sensor temperatures:
 
-### **Operational Workflow**
+| Mode | Trigger | Default `FanPercentAdjust` |
+| :--- | :--- | ---: |
+| **quiet** | All sensors below warning | 50 |
+| **normal** | Any sensor hits warning | 25 |
+| **safe** | Any sensor hits critical, or repeated Redfish failures | 0 (firmware control) |
 
-* **quiet:** Applied when all monitored sensors remain below warning thresholds.
-* **normal:** Applied when one or more sensors cross a warning threshold.
-* **safe:** Enforced immediately if any sensor crosses a critical threshold, or if Redfish connectivity fails repeatedly (see **Max failures**).
+- Higher value = quieter fan profile.
+- **Escalation is instant.** De-escalation uses hysteresis to prevent fan flapping.
+- **Fail-safe:** if the service stops, fans revert to firmware control.
+- Reads `Temperatures[]` for monitoring, `Fans[]` for RPM reporting.
 
-The service is engineered to **fail-safe**. Escalation to maximum cooling occurs instantly, while de-escalation back to quieter modes uses hysteresis to prevent rapid fan speed oscillation (fan flapping). If the service stops for any reason, fans revert to full firmware control by default.
+## Install
 
-## **Problem Statement**
+```bash
+chmod +x hpe-fan-watch-installer.sh
+sudo ./hpe-fan-watch-installer.sh
+```
 
-On certain HPE platforms — particularly those running unsupported operating systems or non-standard hardware configurations — system fans may run at unnecessarily aggressive speeds despite healthy thermals. This project offers a host-side mitigation via Redfish, removing any operational dependency on the AMSD daemon.
+The `whiptail` wizard will:
 
-## **Security Model**
+1. Set the iLO hostname/IP.
+2. Verify and pin the iLO TLS certificate (or supply a CA/PEM).
+3. Create or reuse a least-privilege iLO account.
+4. Check `FanPercentAdjust` support.
+5. Select sensors and set warning/critical thresholds.
+6. Configure poll interval, fan bias, and failure threshold (1–10).
+7. Choose re-assert-on-start, revert-on-exit (default ON), and logging.
 
-Security is a first-class concern in this tool:
+Installer auto-installs dependencies on Debian/Ubuntu, RHEL/Rocky/Fedora, and OpenSUSE Leap.
 
-* **Always-verified TLS.** The installed service never uses `--insecure`. During setup the installer pins the iLO's certificate (or you supply a trusted CA/PEM path), and every Redfish call is verified against it via the official library's `cafile`.
-* **No cleartext credentials.** Service credentials are stored as **encrypted systemd credentials** (`systemd-creds encrypt`, systemd ≥ 250, host/TPM-bound) when available, and delivered to the unit via `LoadCredentialEncrypted=`. On older systems they fall back to a **root-only `0400` environment file**, with a warning suggesting integration with a secrets manager (e.g. HashiCorp Vault). The generated config file contains **no** secrets.
-* **Least privilege.** The dedicated iLO service account is provisioned with only **Login** and **Configure iLO Settings** privileges.
-* **Hardened unit.** The systemd service runs with `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `NoNewPrivileges`, a managed `StateDirectory`, and a `WatchdogSec` health check.
-* **Explicit permissions.** All files are written with strict, explicit modes (secrets `0400`, config `0600`).
+> **TLS note:** Verification is always on. Connect using a hostname/IP present in the iLO certificate's subject/SAN, or regenerate the iLO cert with the correct SAN.
 
-## **Features**
+## Requirements
 
-* **Official tooling:** All iLO I/O runs through HPE's official `python-ilorest-library` (module `redfish`) via an embedded control-plane helper.
-* **Interactive setup:** Driven by a `whiptail`-based terminal UI.
-* **Cross-distro dependency management:** Installs prerequisites on **Debian/Ubuntu (apt), RHEL/Rocky/Fedora (dnf/yum), and OpenSUSE Leap (zypper)**. Fails cleanly with a useful list on unknown package managers.
-* **TLS certificate pinning:** Fetches and displays the iLO certificate fingerprint for confirmation, then pins it for all future calls.
-* **Encrypted credential storage:** `systemd-creds` encryption with a root-only fallback.
-* **Account automation:** Provisions or reuses a least-privilege iLO service account, with automatic cleanup of an orphaned account if setup is aborted.
-* **Compatibility guard:** Probes the iLO generation and `FanPercentAdjust` capability and warns clearly if the platform cannot be driven.
-* **Dynamic inventory:** Discovers and parses the live sensor list directly from iLO prior to configuration.
-* **Granular control:** Custom sensor selection with per-sensor warning and critical thresholds, configurable poll interval, fan-bias tuning, and a configurable failure threshold (1–10).
-* **Persistent, watchdog-protected service:** A dedicated systemd unit with `sd_notify` keepalive, local state caching to avoid redundant PATCH requests, re-assert-on-start, and revert-on-exit (default ON).
-* **Diagnostics:** A formatted `--status` dashboard and a `--dry-run` mode.
-* **Lifecycle management:** Detects existing installs and offers reconfigure, edit, restart, status, logs, and uninstall (optionally deleting the iLO account).
-* **Version tracking:** An embedded `VERSION` is written to the config and shown in the management menu.
+- HPE ProLiant Gen10/Gen11 with iLO 5/6 and Redfish access.
+- Endpoint `/redfish/v1/Chassis/1/Thermal/` exposing `Oem.Hpe.FanPercentAdjust`.
+- Root on the host.
+- Debian/Ubuntu, RHEL/Rocky, Fedora, or OpenSUSE Leap.
 
-## **Technical Architecture**
+Installs: `whiptail`/`newt`, `curl`, `jq`, `openssl`, `python3`, `python3-pip`, `python-ilorest-library`.
 
-The background daemon monitors the following iLO endpoint:
+## Default Sensors
 
-`https://<ILO_HOST>/redfish/v1/Chassis/1/Thermal/`
+Pre-selected when detected:
 
-The script extracts and processes:
-
-* `Temperatures[]` for monitored sensor tracking.
-* `Fans[]` to report current RPM metrics.
-* `Oem.Hpe.FanPercentAdjust` to modify fan behavior.
-
-All requests are made by the embedded Python helper (`redfish_ctl.py`), which logs into iLO with a verified TLS session and returns a clean JSON envelope to the Bash monitor.
-
-### **Operating Modes**
-
-| State | Target Behavior | Default FanPercentAdjust Value |
-| :---- | :---- | :---- |
-| quiet | Maximum noise reduction when thermals are optimal. | 50 |
-| normal | Moderate cooling enhancement upon crossing warning limits. | 25 |
-| safe | Standard firmware control; zero offset bias during critical events or failures. | 0 |
-
-*Note: Per HPE iLO logic, higher offset values translate to a quieter fan profile within this service's architecture.*
-
-## **Recommended Sensors & Default Thresholds**
-
-The installer pre-selects the following reference sensors when detected on the host:
-
-| Sensor | Warning Threshold | Critical Threshold |
-| :---- | ----: | ----- |
+| Sensor | Warning | Critical |
+| :--- | ---: | ---: |
 | 01-Inlet Ambient | 35°C | 40°C |
 | 02-CPU 1 PkgTmp | 75°C | 85°C |
 | 05-Chipset | 75°C | 85°C |
@@ -84,105 +63,71 @@ The installer pre-selects the following reference sensors when detected on the h
 | 21-M2 Zone | 60°C | 70°C |
 | 22-Sys Exhaust 1 | 55°C | 65°C |
 
-## **Requirements**
+## Security
 
-* HPE ProLiant Gen10/Gen11 server with active Redfish network access (iLO 5/6).
-* Functional Redfish endpoint at `/redfish/v1/Chassis/1/Thermal/` exposing `Oem.Hpe.FanPercentAdjust`.
-* Root privileges on the target host OS.
-* One of: Debian/Ubuntu, RHEL/Rocky, Fedora, or OpenSUSE Leap.
+- **Verified TLS:** certificate pinned during setup; no `--insecure`.
+- **Encrypted credentials:** `systemd-creds` (systemd ≥ 250) with a root-only `0400` fallback. Config contains no secrets.
+- **Least privilege:** iLO account gets only Login + Configure iLO Settings.
+- **Hardened unit:** `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `NoNewPrivileges`, `StateDirectory`, `WatchdogSec`.
+- **Strict modes:** secrets `0400`, config `0600`.
 
-The installer automatically installs its prerequisites: `whiptail`/`newt`, `curl`, `jq`, `openssl`, `python3`, `python3-pip`, and HPE's `python-ilorest-library`.
+## Current Install Management
 
-> **TLS note:** Verification succeeds cleanly when you connect using the name or IP present in the iLO certificate's subject/SAN. If the default iLO certificate does not include the IP you connect by, connect via the certificate's hostname or regenerate the iLO certificate with the correct SAN — the service intentionally does **not** weaken verification.
+Re-running the installer detects an existing install and offers:
 
-## **Installation & First Run**
+| Option | Action |
+| :--- | :--- |
+| Reconfigure | Full setup wizard |
+| Edit config | Opens in `$VISUAL` → `$EDITOR` → `nano`/`vim`/`vi`; offers restart |
+| Restart service | `systemctl restart` + status |
+| Show status | `hpe-fan-watch.sh --status` dashboard |
+| Tail logs | `journalctl -u … -n 40 -f` |
+| Uninstall | Full teardown |
 
-Execute the installer script with root privileges:
+Uninstall stops/disables the service, optionally deletes the iLO account, removes all installed files, reloads systemd, and optionally purges `/var/lib/hpe-fan-watch`.
 
-```
-chmod +x hpe-fan-watch-installer.sh
-sudo ./hpe-fan-watch-installer.sh
-```
-
-### **Setup Wizard Steps**
-
-1. **Target definition:** Specify the iLO hostname or IP address.
-2. **TLS pinning:** Fetch and confirm the iLO certificate fingerprint (or supply a trusted CA/PEM path).
-3. **Credentials:** Generate a dedicated least-privilege iLO service account or input existing credentials.
-4. **Compatibility check:** Probe iLO generation and `FanPercentAdjust` availability.
-5. **Sensor selection:** Choose specific hardware sensors to track.
-6. **Threshold definition:** Set warning and critical temperature targets.
-7. **Polling frequency:** Set the monitoring interval.
-8. **Tuning:** Adjust baseline values for quiet, normal, and safe modes.
-9. **Failure threshold:** Set how many consecutive Redfish failures force SAFE (1–10).
-10. **Policy:** Configure re-assert-on-start, revert-on-exit (default ON), and journal logging.
-
-## **Existing Installation Management**
-
-If the installer detects existing components, it routes to an interactive management menu:
-
-| Menu Option | Action Performed |
-| :---- | :---- |
-| **Reconfigure** | Falls through to the full setup wizard. |
-| **Edit config** | Opens the config in `$VISUAL` → `$EDITOR` → `nano`/`vim`/`vi`; offers to restart afterward. |
-| **Restart service** | Runs `systemctl restart` and reports status. |
-| **Show status** | Runs `hpe-fan-watch.sh --status` and displays the dashboard in a scrollable box. |
-| **Tail logs** | Drops to `journalctl -u … -n 40 -f`; Ctrl+C returns to the menu. |
-| **Uninstall** | Comprehensive teardown (see below). |
-
-### **Teardown Sequence**
-
-1. Double-confirmation safety prompt.
-2. Stops and disables the systemd service (failures surfaced via `whiptail`).
-3. **Optionally deletes the iLO service account** via Redfish, after prompting for an iLO administrator login.
-4. Deletes all installed files: monitor, unit, config, credentials, pinned certificate, and helper.
-5. Triggers `systemctl daemon-reload`.
-6. Offers to purge the state directory (`/var/lib/hpe-fan-watch`).
-
-## **File System Footprint**
+## Files
 
 | Path | Purpose | Mode |
-| :---- | :---- | :---- |
-| `/usr/local/sbin/hpe-fan-watch.sh` | Core monitor script | `0750` |
-| `/usr/local/lib/hpe-fan-watch/redfish_ctl.py` | Official-library control-plane helper | `0755` |
-| `/etc/systemd/system/hpe-fan-watch.service` | Systemd unit (watchdog-protected) | `0644` |
-| `/etc/hpe-fan-watch/config` | Configuration (no secrets) | `0600` |
-| `/etc/hpe-fan-watch/ilo.crt` | Pinned iLO TLS certificate | `0644` |
-| `/etc/hpe-fan-watch/ilo.cred` | Encrypted credentials (`systemd-creds` mode) | `0400` |
-| `/etc/hpe-fan-watch/ilo.env` | Root-only credentials (fallback mode) | `0400` |
-| `/var/lib/hpe-fan-watch/` | State/cache directory | `0750` |
+| :--- | :--- | :--- |
+| `/usr/local/sbin/hpe-fan-watch.sh` | Monitor script | `0750` |
+| `/usr/local/lib/hpe-fan-watch/redfish_ctl.py` | Redfish helper | `0755` |
+| `/etc/systemd/system/hpe-fan-watch.service` | systemd unit | `0644` |
+| `/etc/hpe-fan-watch/config` | Config (no secrets) | `0600` |
+| `/etc/hpe-fan-watch/ilo.crt` | Pinned certificate | `0644` |
+| `/etc/hpe-fan-watch/ilo.cred` | Encrypted credentials | `0400` |
+| `/etc/hpe-fan-watch/ilo.env` | Fallback credentials | `0400` |
+| `/var/lib/hpe-fan-watch/` | State/cache | `0750` |
 
-## **CLI Usage Modes**
+## CLI
 
-The core script supports manual execution via the following flags:
-
-```
-# Run a single evaluation cycle and exit
+```bash
+# Single evaluation cycle
 /usr/local/sbin/hpe-fan-watch.sh --once
 
-# Run continuously as a daemon (handled by systemd)
+# Continuous daemon (systemd)
 /usr/local/sbin/hpe-fan-watch.sh --daemon
 
-# Print the formatted sensor/fan status dashboard
+# Status dashboard
 /usr/local/sbin/hpe-fan-watch.sh --status
 
-# Evaluate and log without writing anything to the iLO
+# Evaluate and log only — no iLO writes
 /usr/local/sbin/hpe-fan-watch.sh --dry-run --once
 ```
 
-## **Limitations & Disclaimer**
+## Limitations
 
-* **Support status:** This software operates independently as a Redfish-based workaround and is not an officially supported HPE AMSD deployment.
-* **Firmware compliance:** Proper execution depends on the firmware accepting `Oem.Hpe.FanPercentAdjust`. iLO 4 (Gen8/Gen9) does not expose this control; the installer warns when it cannot be driven.
-* **Validation requirement:** Validate system thermals under sustained production workloads before deploying aggressive noise-reduction profiles.
+- Not an official HPE AMSD deployment.
+- Requires firmware support for `Oem.Hpe.FanPercentAdjust`; iLO 4 (Gen8/Gen9) is not supported.
+- Validate thermals under real workloads before rolling out aggressive noise-reduction profiles.
 
-**Use at your own risk.** Changing fan profiles impacts hardware cooling. Thoroughly test configurations against your environmental profiles and firmware baselines before broad production rollouts.
+**Use at your own risk.** Fan profile changes affect hardware cooling.
 
-## **License**
+## License
 
-This project is open-source. Insert your preferred licensing terms here (e.g., MIT, GPLv3).
+Open source. Insert your preferred license (e.g., MIT, GPLv3).
 
-### **Screenshot**
+## Screenshots
 
 <img width="755" height="462" alt="Setup" src="https://github.com/user-attachments/assets/55449ffa-6f17-4926-b116-f11352a00f65" />
 <img width="755" height="403" alt="Setup2" src="https://github.com/user-attachments/assets/7f4cd0fa-5c69-480f-b749-ac8eaebd48ef" />
